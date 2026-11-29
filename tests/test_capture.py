@@ -271,7 +271,36 @@ def test_notes_with_credentials_or_bad_shape_are_dropped():
     )
     notes = capture.parse_notes(answer)
     assert len(notes) == capture.MAX_NOTES and all(n.subject == "a" for n in notes)
-    assert capture.parse_notes("not json") == [] and capture.parse_notes('{"notes": 3}') == []
+    assert capture.parse_notes('{"notes": 3}') == []
+
+
+def test_an_answer_with_braces_around_its_json_still_parses_and_none_raises():
+    answer = (
+        'Skipped {the build step}. {"notes": [{"subject": "a", "predicate": "b", "value": "c"}]}'
+    )
+    assert [n.value for n in capture.parse_notes(answer)] == ["c"]
+    for bad in ("not json", "", "{broken", '{"other": 1}'):
+        with pytest.raises(ValueError):
+            capture.parse_notes(bad)
+
+
+def test_a_long_private_key_is_hidden_before_the_message_is_cut():
+    key = (
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n" + "Q" * 4000 + "\n-----END OPENSSH PRIVATE KEY-----"
+    )
+    (text,) = capture.windows([Turn("user", f"{'x' * 2000}\nmy key:\n{key}")])
+    assert "QQQQ" not in text and "PRIVATE KEY" not in text
+
+
+def test_every_codex_home_beside_the_default_is_read(home, monkeypatch):
+    for name in (".codex", ".codex-work"):
+        _write(home / name / "sessions" / "2026" / "rollout-x.jsonl", [{"type": "x"}])
+    (home / ".codex-empty").mkdir()
+    found = {str(path.relative_to(home)) for _, path in capture.transcripts(("codex",), home)}
+    assert found == {
+        ".codex/sessions/2026/rollout-x.jsonl",
+        ".codex-work/sessions/2026/rollout-x.jsonl",
+    }
 
 
 # --- Saving ------------------------------------------------------------------------------
@@ -312,7 +341,8 @@ def test_each_conversation_is_read_once_and_then_only_its_new_messages(env, home
     later = FakeWorker([])
     _run(later)
     (sent,) = later.prompts
-    assert "make ship" in sent and "make test" not in sent
+    conversation = sent.split("<conversation>")[1]
+    assert "make ship" in conversation and "make test" not in conversation
 
 
 def test_a_dry_run_saves_and_records_nothing(env, home, repo):
@@ -560,6 +590,73 @@ def test_a_second_capture_does_nothing_while_one_is_running(env, home, repo, mon
     assert cli.main(["capture", "--scheduled"]) == 0  # the lock is free again
     line = capsys.readouterr().out.strip().splitlines()[-1]
     assert re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d 2 notes saved from 1 conversations\.", line)
+
+
+def test_an_answer_without_json_leaves_the_conversation_for_the_next_run(env, home, repo):
+    _claude_transcript(home, repo)
+
+    class Chatty(FakeWorker):
+        def complete(self, system: str, user: str) -> str:
+            return "Nothing worth keeping here."
+
+    result = asyncio.run(capture.run(get_settings(), Chatty([]), Options(), out=io.StringIO()))
+    assert len(result.failed) == 1
+    assert [p.outcome for p in _run(FakeWorker(NOTES))] == ["saved", "saved"]
+
+
+def test_a_store_error_while_saving_leaves_the_conversation_for_the_next_run(
+    env, home, repo, monkeypatch
+):
+    _claude_transcript(home, repo)
+    real = capture.save
+    calls = []
+
+    async def flaky(memory, proposal):
+        calls.append(proposal.subject)
+        if len(calls) == 2:
+            raise RuntimeError("database is locked")
+        return await real(memory, proposal)
+
+    monkeypatch.setattr(capture, "save", flaky)
+    result = asyncio.run(
+        capture.run(get_settings(), FakeWorker(NOTES), Options(), out=io.StringIO())
+    )
+    assert len(result.failed) == 1
+    monkeypatch.setattr(capture, "save", real)
+    # The first note was saved before the error; the retry replays or skips it, never twice.
+    assert [p.outcome for p in _run(FakeWorker(NOTES))] in (
+        ["saved", "saved"],
+        ["similar", "saved"],
+    )
+    rows = asyncio.run(_rows(env, f"default@{PROJECT}"))
+    assert sorted(r["subject"] for r in rows) == ["integration tests", "widget tests"]
+
+
+def test_the_model_sees_saved_values_and_is_told_to_skip_code_details(env, home, repo):
+    async def seed():
+        conn = await connect(str(env))
+        try:
+            memory = DirectMemory(
+                MnemoStore(conn, build_embedder(get_settings()), namespace=f"default@{PROJECT}")
+            )
+            await memory.create(
+                "deploys",
+                "target",
+                "Deploys go to Fly.io from main.",
+                request_id=uuid4(),
+                actor="codex",
+                source="user",
+            )
+        finally:
+            await conn.close()
+
+    asyncio.run(seed())
+    _claude_transcript(home, repo)
+    worker = FakeWorker([])
+    _run(worker)
+    (sent,) = worker.prompts
+    assert "- deploys · target: Deploys go to Fly.io from main." in sent
+    assert "reading the code" in capture.SYSTEM
 
 
 def test_a_failed_conversation_keeps_its_history_for_a_resumed_copy(env, home, repo):
