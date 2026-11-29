@@ -1593,16 +1593,24 @@ the code and the owner's store, and the owner approved these fixes.
   when the key exists under the old name too. New memories go to the remote's name.
   Nothing in the store moves (no migration, no rewritten events); an explicit
   `MNEMO_PROJECT` still names exactly one namespace.
-- **The brief puts what the user said first.** Each scope's rows are ordered by trust
-  (`high`, `medium`, `low`), newest first within each, with `mnemo capture` notes
-  (actor `mnemo-capture`) after all others, so an hourly note-taker cannot push the
-  user's own memories out of the row cap or the character budget. The caps are as
-  in §46.
+- **The brief puts what the user said first, and capture notes last.** Each scope
+  lists its `high`-trust memories (what the user said) first, then the other memories
+  newest first, then the notes `mnemo capture` takes (actor `mnemo-capture`) newest
+  first. Hourly capture writes many notes, so they come after the rest, but up to 4
+  lines are kept for the newest of them (lines they don't use go to the others), so
+  neither side can push the other out entirely. The caps are as in §46. A first
+  version ordered every memory by trust tier; on the owner's Gambit project that kept
+  a stale agent note above newer results, and Gemini 4 Neon's review proposed this
+  order instead.
 - **Capture.** Secrets are hidden before a long message is cut, so a cut cannot leave
   part of a private key without its `BEGIN` line. An answer without the `{"notes": …}`
   object (found with a JSON decoder, so braces around it do not matter), and any store
   error other than a refusal (`INVALID_INPUT`, `REQUEST_ID_REUSED`), leave the
-  conversation for the next run instead of counting it as read. The request ID covers
+  conversation for the next run instead of counting it as read. After 3 unreadable
+  answers for the same messages (`strikes` in `capture-state.json`) the conversation is
+  marked read so it is not paid for every hour; new messages start the count again,
+  and other failures (the CLI, login, network, the store) never count. `--from` checks
+  reviewed notes against the project's older names too. The request ID covers
   the note's value. The model sees each saved memory's subject, predicate and the
   first 100 characters of its value, and is told not to note what an agent can see by
   reading the code; capture still only creates. Codex conversations are read from

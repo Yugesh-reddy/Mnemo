@@ -4,8 +4,9 @@
 
 Adding a remote to a repository no longer hides the memories saved under its path: they
 are read as part of the project, and new ones go to the remote's name, with nothing in
-the store moved. The session brief lists what the user said first and capture notes
-last, so hourly capture cannot crowd them out. Capture hides secrets before cutting
+the store moved. The session brief lists what the user said first, then the other memories
+newest first, and keeps 4 lines for the newest capture notes, so neither crowds the
+other out. Capture hides secrets before cutting
 long messages, retries a conversation when the model's answer or the store fails,
 shows the model saved values and skips code details, and reads every Codex home. A
 reinstall without `claude` on PATH keeps the capture job

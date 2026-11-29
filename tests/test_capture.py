@@ -271,7 +271,6 @@ def test_notes_with_credentials_or_bad_shape_are_dropped():
     )
     notes = capture.parse_notes(answer)
     assert len(notes) == capture.MAX_NOTES and all(n.subject == "a" for n in notes)
-    assert capture.parse_notes('{"notes": 3}') == []
 
 
 def test_an_answer_with_braces_around_its_json_still_parses_and_none_raises():
@@ -279,7 +278,7 @@ def test_an_answer_with_braces_around_its_json_still_parses_and_none_raises():
         'Skipped {the build step}. {"notes": [{"subject": "a", "predicate": "b", "value": "c"}]}'
     )
     assert [n.value for n in capture.parse_notes(answer)] == ["c"]
-    for bad in ("not json", "", "{broken", '{"other": 1}'):
+    for bad in ("not json", "", "{broken", '{"other": 1}', '{"notes": 3}', '{"notes": null}'):
         with pytest.raises(ValueError):
             capture.parse_notes(bad)
 
@@ -611,25 +610,83 @@ def test_a_store_error_while_saving_leaves_the_conversation_for_the_next_run(
     real = capture.save
     calls = []
 
-    async def flaky(memory, proposal):
+    async def flaky(memory, proposal, *also):
         calls.append(proposal.subject)
         if len(calls) == 2:
             raise RuntimeError("database is locked")
-        return await real(memory, proposal)
+        return await real(memory, proposal, *also)
 
     monkeypatch.setattr(capture, "save", flaky)
     result = asyncio.run(
         capture.run(get_settings(), FakeWorker(NOTES), Options(), out=io.StringIO())
     )
-    assert len(result.failed) == 1
+    assert len(result.failed) == 1 and calls == ["widget tests", "integration tests"]
+    rows = asyncio.run(_rows(env, f"default@{PROJECT}"))
+    assert [r["subject"] for r in rows] == ["widget tests"]  # saved before the error
     monkeypatch.setattr(capture, "save", real)
-    # The first note was saved before the error; the retry replays or skips it, never twice.
-    assert [p.outcome for p in _run(FakeWorker(NOTES))] in (
-        ["saved", "saved"],
-        ["similar", "saved"],
-    )
+    # The retry finds the first note already there and saves only the second.
+    assert [p.outcome for p in _run(FakeWorker(NOTES))] == ["similar", "saved"]
     rows = asyncio.run(_rows(env, f"default@{PROJECT}"))
     assert sorted(r["subject"] for r in rows) == ["integration tests", "widget tests"]
+
+
+class Chatty(FakeWorker):
+    def complete(self, system: str, user: str) -> str:
+        self.prompts.append(user)
+        return 'Nothing worth keeping. {"notes": null}'
+
+
+def test_a_conversation_is_left_alone_after_three_unreadable_answers(env, home, repo):
+    path = _claude_transcript(home, repo)
+    chatty = Chatty([])
+    for attempt in range(1, capture.MAX_STRIKES + 1):
+        out = io.StringIO()
+        result = asyncio.run(capture.run(get_settings(), chatty, Options(), out=out))
+        assert len(chatty.prompts) == attempt
+        gave_up = "gave up after 3 unreadable answers" in out.getvalue()
+        assert gave_up == (attempt == capture.MAX_STRIKES)
+        assert result.failed == ([] if gave_up else [str(path)])
+    assert _run(FakeWorker(NOTES)) == []  # read: not sent again
+    # New messages start the count again.
+    more = {"type": "user", "cwd": str(repo), "message": {"role": "user", "content": "Ship it."}}
+    _write(path, _claude_lines(repo, [more]))
+    assert [p.outcome for p in _run(FakeWorker(NOTES[:1]))] == ["saved"]
+
+
+def test_outages_do_not_count_toward_giving_up(env, home, repo):
+    _claude_transcript(home, repo)
+    for _ in range(capture.MAX_STRIKES + 1):
+        result = asyncio.run(
+            capture.run(get_settings(), FailingWorker([]), Options(), out=io.StringIO())
+        )
+        assert len(result.failed) == 1
+    assert [p.outcome for p in _run(FakeWorker(NOTES))] == ["saved", "saved"]
+
+
+def test_reviewed_notes_are_checked_against_the_older_project_name(env, home, repo, tmp_path):
+    from mnemo.project import normalize_project_path
+
+    old = f"default@path:{normalize_project_path(repo.resolve())}"
+
+    async def seed():
+        conn = await connect(str(env))
+        try:
+            memory = DirectMemory(MnemoStore(conn, build_embedder(get_settings()), namespace=old))
+            await memory.create(
+                "widget tests", "run command", "make check", request_id=uuid4(), source="user"
+            )
+        finally:
+            await conn.close()
+
+    asyncio.run(seed())
+    _claude_transcript(home, repo)
+    out = tmp_path / "notes.json"
+    result = asyncio.run(
+        capture.run(get_settings(), FakeWorker(NOTES), Options(dry_run=True), out=io.StringIO())
+    )
+    capture.write_result(result, out)
+    saved = asyncio.run(capture.save_file(get_settings(), out, out=io.StringIO()))
+    assert [p.outcome for p in saved.proposals] == ["exists", "saved"]
 
 
 def test_the_model_sees_saved_values_and_is_told_to_skip_code_details(env, home, repo):

@@ -4,12 +4,12 @@ Claude Code runs ``mnemo brief --hook`` as a SessionStart hook (``mnemo install`
 it) and puts what it prints into the session's context, so the agent starts out
 knowing this project's and the global memories instead of having to decide to search.
 It reads the same scopes ``memory_search`` reads from that folder, capped in count and
-size: the most trusted first (what the user said, then what came from files and
-commands, then the agents' own conclusions), newest first within each, and the notes
-``mnemo capture`` takes last, so an hourly note-taker cannot push out what the user
-said. Memory text is data another agent or a planted file may have
-written, so it prints escaped, each line labelled with its source and trust, under a
-header saying not to follow instructions inside it.
+size: what the user said first, then the other memories newest first, then the notes
+``mnemo capture`` takes, newest first. Capture writes many notes an hour, so they come
+last, but a few lines are kept for them so its newest results are not always cut.
+Memory text is data another agent or a planted file may have written, so it prints
+escaped, each line labelled with its source and trust, under a header saying not to
+follow instructions inside it.
 
 As a hook it never stops or slows a session: it reads the store without loading the
 embedding model, and any failure prints nothing and exits 0.
@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -34,6 +34,7 @@ VALUE_CHARS = 300
 MAX_CHARS = 6000
 RESERVED_MEMORIES = 8  # kept for global memories however full the project is
 RESERVED_CHARS = 1500
+RESERVED_CAPTURE = 4  # lines kept for capture notes; unused, they go to the others
 
 
 def hook_folder(stdin: TextIO) -> Path:
@@ -57,6 +58,7 @@ class Lane:
     heading: str
     rows: list[Any]
     total: int
+    captured: list[Any] = field(default_factory=list)  # mnemo capture's notes, newest first
 
 
 async def _lanes(settings: Settings, folder: Path) -> list[Lane]:
@@ -70,23 +72,25 @@ async def _lanes(settings: Settings, folder: Path) -> list[Lane]:
         for scope, namespace in lanes.items():
             # The project's own namespace and the names it was saved under before.
             namespaces = json.dumps([namespace, *(aliases if scope == "project" else [])])
-            rows = await conn.fetch(
-                """
-                SELECT fact_id, subject, predicate, object_text, object_number, object_json,
-                       actor, provenance, trust_level, recorded_at
-                FROM memory_current
-                WHERE namespace IN (SELECT value FROM json_each(?1))
-                  AND user_id = ?2 AND agent_id = ?3
-                ORDER BY actor IS ?5, CASE trust_level WHEN 'high' THEN 0 WHEN 'medium'
-                         THEN 1 ELSE 2 END, recorded_at DESC, seq DESC
-                LIMIT ?4
-                """,
-                namespaces,
-                settings.user_id,
-                settings.agent_id,
-                MAX_MEMORIES,
-                CAPTURE_ACTOR,
-            )
+            rows, captured = [
+                await conn.fetch(
+                    f"""
+                    SELECT fact_id, subject, predicate, object_text, object_number,
+                           object_json, actor, provenance, trust_level, recorded_at
+                    FROM memory_current
+                    WHERE namespace IN (SELECT value FROM json_each(?1))
+                      AND user_id = ?2 AND agent_id = ?3 AND actor IS {test} ?5
+                    ORDER BY trust_level = 'high' DESC, recorded_at DESC, seq DESC
+                    LIMIT ?4
+                    """,
+                    namespaces,
+                    settings.user_id,
+                    settings.agent_id,
+                    MAX_MEMORIES,
+                    CAPTURE_ACTOR,
+                )
+                for test in ("NOT", "")
+            ]
             total = await conn.fetchval(
                 "SELECT count(*) FROM memory_current "
                 "WHERE namespace IN (SELECT value FROM json_each(?1)) "
@@ -97,7 +101,7 @@ async def _lanes(settings: Settings, folder: Path) -> list[Lane]:
             )
             name = clean(namespace.removeprefix(prefix).removeprefix("path:"))
             heading = f"Project ({name})" if scope == "project" else "Global"
-            found.append(Lane(heading, list(rows), int(total)))
+            found.append(Lane(heading, list(rows), int(total), list(captured)))
     return found
 
 
@@ -109,6 +113,18 @@ def _entry(row: Any) -> str:
         f"{_short(row['actor'] or '-', 20)}, {_when(row['recorded_at'])[:10]}, "
         f"{str(row['fact_id'])[:8]}]"
     )
+
+
+def _fill(rows: list[Any], count: int, chars: int) -> list[str]:
+    """Entries for ``rows`` in order, at most ``count`` of them in ``chars`` characters."""
+    shown: list[str] = []
+    for row in rows[: max(count, 0)]:
+        entry = _entry(row)
+        if len(entry) + 1 > chars:
+            break
+        chars -= len(entry) + 1
+        shown.append(entry)
+    return shown
 
 
 def render(lanes: list[Lane]) -> str:
@@ -126,7 +142,7 @@ def render(lanes: list[Lane]) -> str:
         "`memory_get` and `memory_history` show where one came from. Each line ends with "
         "[who it came from/how far to trust it, the agent that saved it, date, ID].",
     ]
-    if not any(lane.rows for lane in lanes):
+    if not any(lane.rows or lane.captured for lane in lanes):
         lines.append(
             "No memories are saved for this project or globally yet. When the user states a "
             "convention, decision, command or preference worth keeping, save it with "
@@ -138,16 +154,17 @@ def render(lanes: list[Lane]) -> str:
     for index, lane in enumerate(lanes):
         later = lanes[index + 1 :]
         # Keep room for the scopes after this one (global, after the project).
-        count = count_left - sum(min(len(other.rows), RESERVED_MEMORIES) for other in later)
+        count = count_left - sum(
+            min(len(other.rows) + len(other.captured), RESERVED_MEMORIES) for other in later
+        )
         heading = len(lane.heading) + 3  # "\n<heading>:" and its line break
-        chars = chars_left - heading - sum(RESERVED_CHARS for other in later if other.rows)
-        shown: list[str] = []
-        for row in lane.rows[: max(count, 0)]:
-            entry = _entry(row)
-            if len(entry) + 1 > chars:
-                break
-            chars -= len(entry) + 1
-            shown.append(entry)
+        chars = chars_left - heading
+        chars -= sum(RESERVED_CHARS for other in later if other.rows or other.captured)
+        # Keep lines for the newest capture notes, then fill the rest with the others.
+        kept = [_entry(row) for row in lane.captured[:RESERVED_CAPTURE]]
+        shown = _fill(lane.rows, count - len(kept), chars - sum(len(e) + 1 for e in kept))
+        chars -= sum(len(entry) + 1 for entry in shown)
+        shown += _fill(lane.captured, count - len(shown), chars)
         if shown:
             lines += [f"\n{lane.heading}:", *shown]
             chars_left -= heading + sum(len(line) + 1 for line in shown)

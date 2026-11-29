@@ -57,6 +57,7 @@ IDLE_MINUTES = 30  # a conversation untouched this long counts as finished
 MESSAGE_CHARS = 1500  # each message is cut to this, keeping its start and end
 WINDOW_CHARS = 14000  # conversation text per model call
 MAX_NOTES = 6  # per model call
+MAX_STRIKES = 3  # unreadable answers for one conversation before it is left alone
 MAX_PER_CONVERSATION = 8  # after the merge pass
 KNOWN_LIMIT = 80  # existing memories listed so the model does not repeat them
 VALUE_CHARS = 400
@@ -441,26 +442,29 @@ class Note:
     value: str
 
 
+class Unreadable(ValueError):
+    """A model's answer with no ``{"notes": [...]}`` in it."""
+
+
 def _answer(text: str) -> dict:
-    """The ``{"notes": ...}`` object in a model's answer, wherever it sits in the text."""
+    """The ``{"notes": [...]}`` object in a model's answer, wherever it sits in the text."""
     decoder = json.JSONDecoder()
     for brace in re.finditer(r"\{", text):
         try:
             data, _ = decoder.raw_decode(text, brace.start())
         except json.JSONDecodeError:
             continue
-        if isinstance(data, dict) and "notes" in data:
+        if isinstance(data, dict) and isinstance(data.get("notes"), list):
             return data
-    raise ValueError(f"the model's answer has no notes JSON: {text[:120]!r}")
+    raise Unreadable(f"the model's answer has no notes JSON: {text[:120]!r}")
 
 
 def parse_notes(text: str, limit: int = MAX_NOTES) -> list[Note]:
     """Notes from a model's answer; a note that is malformed, empty, overlong or holds a
-    credential is dropped. An answer without the JSON raises ValueError, so the
+    credential is dropped. An answer without the JSON raises Unreadable, so the
     conversation is read again next run instead of counting as read with no notes."""
-    items = _answer(text or "").get("notes")
     notes = []
-    for item in items if isinstance(items, list) else []:
+    for item in _answer(text or "")["notes"]:
         if not isinstance(item, dict):
             continue
         parts = [str(item.get(key) or "").strip() for key in ("subject", "predicate", "value")]
@@ -490,6 +494,8 @@ class State:
         data = data if isinstance(data, dict) else {}
         self.read: dict[str, Any] = data.get("read") if isinstance(data.get("read"), dict) else {}
         self.seen: set[str] = set(data.get("seen") or [])
+        strikes = data.get("strikes")
+        self.strikes: dict[str, Any] = strikes if isinstance(strikes, dict) else {}
 
     def done(self, path: Path) -> int:
         entry = self.read.get(str(path))
@@ -499,8 +505,21 @@ class State:
         at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         self.read[str(path)] = {"turns": max(len(turns), self.done(path)), "at": at}
         self.seen.update(turn.key for turn in turns)
+        self.strikes.pop(str(path), None)
+        self._save()
+
+    def strike(self, path: Path, turns: int) -> int:
+        """Count an unreadable answer for this conversation at ``turns`` messages, and
+        return how many it has had; new messages start the count again."""
+        entry = self.strikes.get(str(path))
+        count = entry["count"] if isinstance(entry, dict) and entry.get("turns") == turns else 0
+        self.strikes[str(path)] = {"turns": turns, "count": count + 1}
+        self._save()
+        return count + 1
+
+    def _save(self) -> None:
         tmp = self.path.with_suffix(".tmp")
-        data = {"read": self.read, "seen": sorted(self.seen)}
+        data = {"read": self.read, "seen": sorted(self.seen), "strikes": self.strikes}
         tmp.write_text(json.dumps(data, indent=1, sort_keys=True))
         os.replace(tmp, self.path)
 
@@ -676,10 +695,22 @@ async def run(settings: Settings, worker: Worker, options: Options, out: Any = N
                 finally:
                     await conn.close()
         except Exception as exc:  # noqa: BLE001 - one conversation must not stop the rest
+            print(f"  failed   {type(exc).__name__}: {str(exc)[:300]}", file=out, flush=True)
+            # An answer the model keeps getting wrong would be paid for every hour; an
+            # outage, a login or a store error is not the conversation's fault.
+            strikes = (
+                state.strike(conv.path, len(conv.turns))
+                if isinstance(exc, Unreadable) and not options.dry_run
+                else 0
+            )
+            if strikes >= MAX_STRIKES:
+                print(f"  gave up after {strikes} unreadable answers", file=out, flush=True)
+                seen.update(turn.key for turn in conv.turns)
+                state.mark(conv.path, conv.turns)
+                continue
             # Not marked as read, so the next run tries it again (a note saved before the
             # failure replays its receipt then, by its request ID).
             result.failed.append(str(conv.path))
-            print(f"  failed   {type(exc).__name__}: {str(exc)[:300]}", file=out, flush=True)
             continue
         # Only now: a conversation that failed keeps its history for a copy of it.
         seen.update(turn.key for turn in conv.turns)
@@ -750,9 +781,19 @@ async def save_file(settings: Settings, path: Path, out: Any = None) -> Result:
     conn = await connect(settings.db, create=False)
     try:
         await check_schema(conn)
+        aliases: dict[str, list[str]] = {}  # per transcript: the project's older names
         for proposal in result.proposals:
+            if proposal.transcript not in aliases:
+                transcript = Path(proposal.transcript)
+                conv = read(proposal.agent, transcript) if transcript.exists() else None
+                folder = conv.folder if conv is not None else None
+                aliases[proposal.transcript] = project_aliases(settings.namespace, None, folder)
             memory = DirectMemory(_store(conn, settings, proposal.namespace, embedder))
-            proposal.outcome = await save(memory, proposal)
+            also = [
+                DirectMemory(_store(conn, settings, alias, embedder))
+                for alias in aliases[proposal.transcript]
+            ]
+            proposal.outcome = await save(memory, proposal, also)
             print(
                 f"{proposal.outcome:<8} {proposal.project}: "
                 f"{proposal.subject} · {proposal.predicate}",
