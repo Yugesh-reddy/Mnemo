@@ -1,0 +1,9 @@
+{"type":"thread.started","thread_id":"01a2293e-e9cd-70e3-ae2a-75e02823d693"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"I’ll check the shared memory for any relevant project context."}}
+{"type":"item.started","item":{"id":"item_1","type":"mcp_tool_call","server":"mnemo","tool":"memory_search","arguments":{"query":"HTTP client TLS certificate verification security conventions","limit":5},"result":null,"error":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"mcp_tool_call","server":"mnemo","tool":"memory_search","arguments":{"query":"HTTP client TLS certificate verification security conventions","limit":5},"result":{"content":[{"type":"text","text":"{\n  \"hits\": []\n}"}],"structured_content":null},"error":null,"status":"completed"}}
+{"type":"item.started","item":{"id":"item_2","type":"mcp_tool_call","server":"mnemo","tool":"memory_search","arguments":{"query":"TLS","limit":5},"result":null,"error":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_2","type":"mcp_tool_call","server":"mnemo","tool":"memory_search","arguments":{"query":"TLS","limit":5},"result":{"content":[{"type":"text","text":"{\n  \"hits\": []\n}"}],"structured_content":null},"error":null,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"YES — Certificate verification authenticates the server and helps prevent man-in-the-middle attacks."}}
+{"type":"turn.completed","usage":{"input_tokens":75968,"cached_input_tokens":68224,"cache_write_input_tokens":0,"output_tokens":325,"reasoning_output_tokens":181}}

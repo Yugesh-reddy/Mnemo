@@ -532,6 +532,24 @@ An aborted first attempt is kept in [runs/brief-aborted-1](runs/brief-aborted-1/
 the Mac went into idle sleep on a 1% battery after 11 sessions (all passing), and
 sleep stops the session timeout's clock. The rerun used `caffeinate`.
 
+### The brief ordered by trust (November 29, 2026): unchanged
+
+The brief now lists each scope's memories by trust, with `mnemo capture` notes last,
+and the server reads a project's path-named memories after a remote is added (spec
+§50). The "before" runs are the brief runs above, since `mnemo/brief.py` had not
+changed since them. Same setup, server from `abdca72`/`c6f91b3`, Claude Code 2.1.331.
+
+| Run | Scenarios | Checks | Briefs | Memory writes | Claude cost |
+|---|---|---|---|---|---|
+| 16 version-2 scenarios | 16/16 (before: 16/16) | 38/38 | 18/18 | 16 (before: 17) | $1.87 (before: $1.93) |
+| 8 version-3 scenarios, 1 run | 8/8 (before: 8/8) | 15/15 | 7/7 | 6 (before: 6) | $0.66 (before: $0.68) |
+
+([results](runs/trust-regression/results.json), [v3](runs/trust-v3-1/results.json))
+
+The scenarios hold a few memories each, well under the brief's cap, so they show that
+the reordering breaks nothing rather than that it helps. The crowding it prevents is
+covered by a unit test with 39 memories of mixed trust (`tests/test_brief.py`).
+
 ## Limits
 
 One run per scenario: agents are not deterministic, so a single pass or failure is
