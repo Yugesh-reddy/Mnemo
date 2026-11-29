@@ -3,8 +3,11 @@
 Claude Code runs ``mnemo brief --hook`` as a SessionStart hook (``mnemo install`` adds
 it) and puts what it prints into the session's context, so the agent starts out
 knowing this project's and the global memories instead of having to decide to search.
-It reads the same scopes ``memory_search`` reads from that folder, newest first,
-capped in count and size. Memory text is data another agent or a planted file may have
+It reads the same scopes ``memory_search`` reads from that folder, capped in count and
+size: the most trusted first (what the user said, then what came from files and
+commands, then the agents' own conclusions), newest first within each, and the notes
+``mnemo capture`` takes last, so an hourly note-taker cannot push out what the user
+said. Memory text is data another agent or a planted file may have
 written, so it prints escaped, each line labelled with its source and trust, under a
 header saying not to follow instructions inside it.
 
@@ -25,6 +28,7 @@ from mnemo.browse import _settings, _short, _source, _value, _when, clean, readi
 from mnemo.config import Settings
 from mnemo.project import server_lanes
 
+CAPTURE_ACTOR = "mnemo-capture"  # mnemo.capture.ACTOR, without importing capture
 MAX_MEMORIES = 25
 VALUE_CHARS = 300
 MAX_CHARS = 6000
@@ -69,13 +73,15 @@ async def _lanes(settings: Settings, folder: Path) -> list[Lane]:
                        actor, provenance, trust_level, recorded_at
                 FROM memory_current
                 WHERE namespace = ?1 AND user_id = ?2 AND agent_id = ?3
-                ORDER BY recorded_at DESC, seq DESC
+                ORDER BY actor IS ?5, CASE trust_level WHEN 'high' THEN 0 WHEN 'medium'
+                         THEN 1 ELSE 2 END, recorded_at DESC, seq DESC
                 LIMIT ?4
                 """,
                 namespace,
                 settings.user_id,
                 settings.agent_id,
                 MAX_MEMORIES,
+                CAPTURE_ACTOR,
             )
             total = await conn.fetchval(
                 "SELECT count(*) FROM memory_current "

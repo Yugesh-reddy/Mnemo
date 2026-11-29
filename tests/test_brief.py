@@ -376,3 +376,32 @@ def test_settings_it_cannot_read_skip_only_the_brief(tmp_path, monkeypatch, caps
     assert after == text
     assert (claude / "CLAUDE.md").exists()  # the rest of the install went ahead
     assert inst.main(base + ["--uninstall"], runner=runner) == 0
+
+
+async def test_what_the_user_said_comes_first_and_captured_notes_last(env, repo, monkeypatch):
+    """Hourly capture writes many newer low-trust notes; they must not push out what the
+    user said or what an agent saved, in the row cap or the character budget."""
+    conn = await connect(env)
+    try:
+        project = await _direct(conn, f"default@{PROJECT}")
+        for n in range(3):
+            await project.create(f"said{n}", "v", "u" * 40, request_id=uuid4(), source="user")
+        for n in range(3):
+            await project.create(
+                f"agent{n}", "v", "a" * 40, request_id=uuid4(), actor="codex", source="agent"
+            )
+        for n in range(3):
+            await project.create(f"file{n}", "v", "f" * 40, request_id=uuid4(), source="tool")
+        for n in range(30):  # newest of all
+            await project.create(
+                f"cap{n}", "v", "c" * 40, request_id=uuid4(), actor="mnemo-capture", source="agent"
+            )
+    finally:
+        await conn.close()
+    lines = [line for line in (await brief_mod.brief(repo)).splitlines() if line.startswith("- ")]
+    order = [line[2:].split(" ·")[0].rstrip("0123456789") for line in lines]
+    assert order[:9] == ["said"] * 3 + ["file"] * 3 + ["agent"] * 3
+    assert set(order[9:]) == {"cap"} and len(order) == brief_mod.MAX_MEMORIES
+    monkeypatch.setattr(brief_mod, "MAX_CHARS", 2000)
+    lines = [line for line in (await brief_mod.brief(repo)).splitlines() if line.startswith("- ")]
+    assert sum(not line.startswith("- cap") for line in lines) == 9 and len(lines) < 20
