@@ -1576,3 +1576,41 @@ system and for sending Codex conversations to Haiku.
 note made stale by a later conversation stays until an agent or the user corrects it;
 Cursor and Antigravity conversations are not read.
 
+
+## 50. Fixes after a review of capture and the brief — November 29, 2026
+
+The owner asked Gemini 4 Neon to review the project; its findings were checked against
+the code and the owner's store, and the owner approved these fixes.
+
+- **A remote no longer hides earlier memories.** A repository with no remote is named
+  `path:<top level>` (§19); adding a remote renamed its project scope, so what was saved
+  before stopped being read there (the owner's Gambit had 10 memories under its path
+  and new ones under its remote). When the project is detected from a folder and named
+  by a remote, the folder's `path:` namespace is now read as part of the project scope
+  (`project_aliases`): `memory_search`, the brief (one query, one cap, over both),
+  `mnemo ls`/`search`/`show`/`log`, and the fact-ID tools, which act in the namespace
+  that holds the fact. `memory_create` in the project scope returns `ALREADY_EXISTS`
+  when the key exists under the old name too. New memories go to the remote's name.
+  Nothing in the store moves (no migration, no rewritten events); an explicit
+  `MNEMO_PROJECT` still names exactly one namespace.
+- **The brief puts what the user said first.** Each scope's rows are ordered by trust
+  (`high`, `medium`, `low`), newest first within each, with `mnemo capture` notes
+  (actor `mnemo-capture`) after all others, so an hourly note-taker cannot push the
+  user's own memories out of the row cap or the character budget. The caps are as
+  in §46.
+- **Capture.** Secrets are hidden before a long message is cut, so a cut cannot leave
+  part of a private key without its `BEGIN` line. An answer without the `{"notes": …}`
+  object (found with a JSON decoder, so braces around it do not matter), and any store
+  error other than a refusal (`INVALID_INPUT`, `REQUEST_ID_REUSED`), leave the
+  conversation for the next run instead of counting it as read. The request ID covers
+  the note's value. The model sees each saved memory's subject, predicate and the
+  first 100 characters of its value, and is told not to note what an agent can see by
+  reading the code; capture still only creates. Codex conversations are read from
+  every `~/.codex*` home holding `sessions/` (and `CODEX_HOME`), not one hardcoded
+  second home, so no second install is needed for another Codex home (§49).
+- **Installer.** A reinstall that cannot find the `claude` CLI leaves an existing
+  capture job's file and launchd state as they are, with a note; it used to delete the
+  job. `--no-auto-capture` and `--uninstall` still remove it.
+
+**Not done:** a review inbox for captured notes (the owner chose fully automatic
+capture), and a session brief for agents other than Claude Code.

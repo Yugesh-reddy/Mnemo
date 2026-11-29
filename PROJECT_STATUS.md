@@ -1,5 +1,16 @@
 # Mnemo — implementation status
 
+## Fixes after a review of capture and the brief (November 29, 2026)
+
+Adding a remote to a repository no longer hides the memories saved under its path: they
+are read as part of the project, and new ones go to the remote's name, with nothing in
+the store moved. The session brief lists what the user said first and capture notes
+last, so hourly capture cannot crowd them out. Capture hides secrets before cutting
+long messages, retries a conversation when the model's answer or the store fails,
+shows the model saved values and skips code details, and reads every Codex home. A
+reinstall without `claude` on PATH keeps the capture job
+([spec §50](PROJECT_SPEC.md#50-fixes-after-a-review-of-capture-and-the-brief--november-29-2026)).
+
 ## Capture runs every hour on its own (November 28, 2026)
 
 `mnemo install --auto-capture` (macOS) adds a launchd job that runs `mnemo capture`
