@@ -160,8 +160,10 @@ def render(lanes: list[Lane]) -> str:
         heading = len(lane.heading) + 3  # "\n<heading>:" and its line break
         chars = chars_left - heading
         chars -= sum(RESERVED_CHARS for other in later if other.rows or other.captured)
-        # Keep lines for the newest capture notes, then fill the rest with the others.
-        kept = [_entry(row) for row in lane.captured[:RESERVED_CAPTURE]]
+        # Keep lines for the newest capture notes, then fill the rest with the others. With
+        # other memories to show, the kept lines take at most half the lines and space.
+        share = (count // 2, chars // 2) if lane.rows else (count, chars)
+        kept = _fill(lane.captured, min(RESERVED_CAPTURE, share[0]), share[1])
         shown = _fill(lane.rows, count - len(kept), chars - sum(len(e) + 1 for e in kept))
         chars -= sum(len(entry) + 1 for entry in shown)
         shown += _fill(lane.captured, count - len(shown), chars)

@@ -432,3 +432,42 @@ async def test_memories_saved_before_the_remote_are_in_the_project_lane(env, rep
     ]
     text = brief_mod.render(lanes)
     assert "make check" in text and "github actions" in text
+
+
+def _row(subject, value, actor="claude-code", trust="high"):
+    return {
+        "fact_id": uuid4(),
+        "subject": subject,
+        "predicate": "v",
+        "object_text": value,
+        "object_number": None,
+        "object_json": None,
+        "actor": actor,
+        "provenance": "user_stated",
+        "trust_level": trust,
+        "recorded_at": "2026-11-29T00:00:00.000000Z",
+    }
+
+
+def test_kept_capture_lines_never_push_out_every_other_memory(monkeypatch):
+    """Neon's cases: long capture notes, a tight budget, and fewer lines than the
+    reservation still leave room for what the user said."""
+    said = [_row(f"said{n}", "short") for n in range(3)]
+    long_notes = [_row(f"cap{n}", "c" * 290, "mnemo-capture", "low") for n in range(4)]
+
+    def shown(lanes):
+        return [line[2:].split(" ·")[0] for line in render(lanes).splitlines() if line[:2] == "- "]
+
+    render = brief_mod.render
+    monkeypatch.setattr(brief_mod, "MAX_CHARS", 1400)
+    lines = shown([brief_mod.Lane("Global", said, 7, long_notes)])
+    assert lines[:3] == ["said0", "said1", "said2"] and "cap0" in lines
+    monkeypatch.setattr(brief_mod, "MAX_CHARS", 800)
+    lines = shown([brief_mod.Lane("Global", said[:2], 3, long_notes[:1])])
+    assert lines == ["said0", "said1"]
+    monkeypatch.setattr(brief_mod, "MAX_CHARS", 6000)
+    monkeypatch.setattr(brief_mod, "MAX_MEMORIES", 3)
+    many = [_row(f"said{n}", "short") for n in range(5)]
+    short_notes = [_row(f"cap{n}", "c", "mnemo-capture", "low") for n in range(4)]
+    lines = shown([brief_mod.Lane("Global", many, 9, short_notes)])
+    assert lines == ["said0", "said1", "cap0"]
