@@ -965,14 +965,22 @@ def plan(
         if auto_capture is None:  # not asked either way: keep the job that is there
             auto_capture = capture_agents(existing)
         claude = shutil.which("claude") if auto_capture and not uninstall else None
-        if auto_capture and not uninstall and claude is None:
+        # Without the CLI a new job can't be written, but a job that is there stays as
+        # it is (it found claude when it was made): only --no-auto-capture removes it.
+        keep = bool(existing) and bool(auto_capture) and not uninstall and claude is None
+        if keep:
+            notes.append(
+                "Left the automatic capture job as it was: the Claude Code CLI was not "
+                "found, so it could not be updated."
+            )
+        elif auto_capture and not uninstall and claude is None:
             notes.append(
                 "Skipped automatic capture: it asks Haiku through the Claude Code CLI, "
                 "which was not found."
             )
         job = capture_job(settings, backend, auto_capture, claude) if claude else None
         target = capture_plist(job)
-        if existing or target:
+        if (existing or target) and not keep:
             domain = f"gui/{os.getuid()}"
             loaded = runner(["launchctl", "print", f"{domain}/{CAPTURE_LABEL}"]).returncode == 0
             changed = target != existing

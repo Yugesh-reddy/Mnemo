@@ -1265,6 +1265,30 @@ def test_a_kept_job_keeps_reading_codex(homes, tmp_path, monkeypatch):
     assert inst.capture_agents("") == ()
 
 
+def test_a_job_is_left_as_it_was_when_claude_is_not_found(homes, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(inst.sys, "platform", "darwin")
+    claude, codex = homes
+    agents_dir = tmp_path / "LaunchAgents"
+    job = agents_dir / "com.mnemohive.capture.plist"
+    extra = ["--launch-agents-dir", str(agents_dir), "--yes"]
+    assert inst.main(args(claude, codex, "--capture-codex", *extra), runner=LaunchctlCli(job)) == 0
+    before = job.read_bytes()
+    found = inst.shutil.which
+    monkeypatch.setattr(
+        inst.shutil, "which", lambda name, *a, **kw: None if name == "claude" else found(name)
+    )
+    capsys.readouterr()
+    for asked in ([], ["--capture-codex"]):
+        kept = LaunchctlCli(job, loaded=True)
+        assert inst.main(args(claude, codex, *asked, *extra), runner=kept) == 0
+        assert job.read_bytes() == before
+        assert not [c for c in kept.calls if c[0] == "launchctl" and c[1] != "print"]
+        assert "Left the automatic capture job as it was" in capsys.readouterr().out
+    off = LaunchctlCli(job, loaded=True)
+    assert inst.main(args(claude, codex, "--no-auto-capture", *extra), runner=off) == 0
+    assert not job.exists() and ["launchctl", "bootout"] in [c[:2] for c in off.calls]
+
+
 def test_uninstall_removes_the_capture_job(homes, tmp_path, monkeypatch):
     monkeypatch.setattr(inst.sys, "platform", "darwin")
     claude, codex = homes
