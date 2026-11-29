@@ -380,6 +380,11 @@ mnemo capture --from notes.json            # save the notes you kept
 mnemo capture --agent codex                # also Codex conversations (sent to Anthropic)
 ```
 
+On macOS, `mnemo install --auto-capture` runs it for you every hour (a launchd job in
+`~/Library/LaunchAgents/com.mnemohive.capture.plist`, logging to `~/.mnemo/capture.log`);
+add `--capture-codex` to read Codex conversations too. Later installs keep the job;
+`mnemo install --no-auto-capture` or `mnemo uninstall` removes it.
+
 ([spec §47](https://github.com/Yugesh-reddy/Mnemo/blob/main/PROJECT_SPEC.md#47-capture-a-note-taker-for-finished-conversations--november-23-2026))
 
 ## Review memory in the browser

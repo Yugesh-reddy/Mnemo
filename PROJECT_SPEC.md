@@ -1537,3 +1537,42 @@ plugin hooks already loading there show. **Not measured:** Cursor (no CLI instal
 and OpenCode (no funded provider), and long real sessions. Cursor and Antigravity ask
 before each Mnemo call until its tools are allowed, so a save can wait on a prompt.
 
+
+## 49. Capture runs every hour on its own — November 28, 2026
+
+The owner wants memory to fill with no one deciding to save: whatever happens in a
+session should reach memory without being asked. Agents saving by choice (§48) and the
+brief (§46) stay; on top of them `mnemo install --auto-capture` now schedules capture
+(§47), the "not built" item there, with the owner's approval for this change to the
+system and for sending Codex conversations to Haiku.
+
+- **The job.** On macOS, `~/Library/LaunchAgents/com.mnemohive.capture.plist` runs
+  `mnemo capture --scheduled --agent claude-code` (plus `--agent codex` with
+  `--capture-codex`) every hour (`StartInterval` 3600) and at login (`RunAtLoad`), as a
+  background, low-priority process. launchd gives a job almost no environment, so the
+  job carries the store settings the agents' servers use (`server_env`, actor
+  `mnemo-capture`) and a `PATH` starting with the folder `claude` was found in; output
+  goes to `capture.log` beside the store. launchd never starts the job twice at once.
+- **Installer.** The plist is written like any other file in the preview, then loaded
+  with `launchctl bootstrap gui/<uid>` after the files are written; a loaded job is
+  first stopped (`launchctl bootout`) when its file changes or goes. A later install
+  without the flag keeps the job and whose conversations it reads (this machine needs
+  a second install for another Codex home); `--no-auto-capture` and `--uninstall` stop
+  it and delete the file. Without the
+  `claude` CLI it is skipped with a note; on other systems a note says to run `mnemo
+  capture` from cron or Task Scheduler.
+- **Capture for unattended runs.** A lock (`capture.lock` beside the store, `flock`)
+  makes a run started while another holds it print one line and do nothing. A
+  conversation the model fails on (`claude` not logged in, a timeout) is reported in
+  the log, not marked as read, and retried by the next run; the others go ahead, and its
+  messages do not count as read for a resumed copy of it.
+  `--scheduled` starts the summary line with the date and time.
+- **Checked on the owner's Mac.** A launchd job built the same way, run from the
+  checkout as a dry run against a scratch store, reached the Claude login without a
+  terminal, read a 489-message Gambit conversation and proposed 8 notes (decisions with
+  their reasons and measured results), exiting 0.
+
+**Still true from §47:** notes are low trust; capture never updates or retracts, so a
+note made stale by a later conversation stays until an agent or the user corrects it;
+Cursor and Antigravity conversations are not read.
+

@@ -1171,3 +1171,131 @@ def test_an_antigravity_config_it_cannot_rewrite_skips_that_folder_only(homes, t
     assert "mnemo" in json.loads((t3 / "config" / "mcp_config.json").read_text())["mcpServers"]
     asked = args(claude, codex, "--agent", "antigravity", "--yes")
     assert inst.main(asked, runner=FakeCli()) == 2
+
+
+# --- Automatic capture (launchd) ---------------------------------------------------------
+
+
+class LaunchctlCli(FakeCli):
+    """FakeCli that knows whether the capture job is loaded, and checks that a job is
+    started only once its file is written."""
+
+    def __init__(self, job: Path, loaded: bool = False):
+        super().__init__()
+        self.job, self.loaded = job, loaded
+
+    def __call__(self, argv):
+        argv = list(argv)
+        if argv[:2] == ["launchctl", "print"]:
+            self.calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0 if self.loaded else 113, "", "")
+        if argv[:2] == ["launchctl", "bootstrap"]:
+            assert Path(argv[3]).is_file(), "the job is started before its file exists"
+        return super().__call__(argv)
+
+
+def test_auto_capture_adds_an_hourly_job_that_later_installs_keep(
+    homes, tmp_path, monkeypatch, capsys
+):
+    import plistlib
+
+    monkeypatch.setattr(inst.sys, "platform", "darwin")
+    claude, codex = homes
+    agents_dir = tmp_path / "LaunchAgents"
+    job = agents_dir / "com.mnemohive.capture.plist"
+    extra = ["--launch-agents-dir", str(agents_dir), "--yes"]
+    both = ["--auto-capture", "--capture-codex", *extra]
+    cli = LaunchctlCli(job)
+    assert inst.main(args(claude, codex, *both), runner=cli) == 0
+    data = plistlib.loads(job.read_bytes())
+    argv = data["ProgramArguments"]
+    assert argv[0].endswith("mnemo") and argv[1:3] == ["capture", "--scheduled"]
+    assert argv[3:] == ["--agent", "claude-code", "--agent", "codex"]
+    store = tmp_path / "store" / "mnemo.db"
+    env = data["EnvironmentVariables"]
+    assert env["MNEMO_DB"] == str(store) and env["MNEMO_ACTOR"] == "mnemo-capture"
+    assert env["PATH"].split(os.pathsep)[0] == "/usr/local/bin"  # where `claude` was found
+    assert data["StartInterval"] == 3600 and data["RunAtLoad"] is True
+    assert data["StandardOutPath"] == str(store.with_name("capture.log"))
+    uid = os.getuid()
+    assert ["launchctl", "bootstrap", f"gui/{uid}", str(job)] in cli.calls
+    out = capsys.readouterr().out
+    assert "Codex conversations are sent to Anthropic" in out and "uses your Claude usage" in out
+
+    # Already loaded and unchanged: nothing to do for the job.
+    same = LaunchctlCli(job, loaded=True)
+    assert inst.main(args(claude, codex, *both), runner=same) == 0
+    assert not [
+        c for c in same.calls if c[:2] in (["launchctl", "bootout"], ["launchctl", "bootstrap"])
+    ]
+
+    # Claude Code only: the loaded job is stopped, rewritten and started again.
+    narrower = LaunchctlCli(job, loaded=True)
+    assert inst.main(args(claude, codex, "--auto-capture", *extra), runner=narrower) == 0
+    steps = [c[:2] for c in narrower.calls if c[0] == "launchctl"]
+    assert steps == [["launchctl", "print"], ["launchctl", "bootout"], ["launchctl", "bootstrap"]]
+    assert "codex" not in plistlib.loads(job.read_bytes())["ProgramArguments"]
+
+    # A plain reinstall (another Codex home, `make agents`) keeps the job as it is.
+    plain = LaunchctlCli(job, loaded=True)
+    before = job.read_bytes()
+    assert inst.main(args(claude, codex, *extra), runner=plain) == 0
+    assert job.read_bytes() == before
+    assert [c[:2] for c in plain.calls if c[0] == "launchctl"] == [["launchctl", "print"]]
+
+    # --no-auto-capture stops the job and deletes its file.
+    off = LaunchctlCli(job, loaded=True)
+    assert inst.main(args(claude, codex, "--no-auto-capture", *extra), runner=off) == 0
+    assert ["launchctl", "bootout", f"gui/{uid}/com.mnemohive.capture"] in off.calls
+    assert not job.exists()
+
+
+def test_a_kept_job_keeps_reading_codex(homes, tmp_path, monkeypatch):
+    import plistlib
+
+    monkeypatch.setattr(inst.sys, "platform", "darwin")
+    claude, codex = homes
+    agents_dir = tmp_path / "LaunchAgents"
+    job = agents_dir / "com.mnemohive.capture.plist"
+    extra = ["--launch-agents-dir", str(agents_dir), "--yes"]
+    assert inst.main(args(claude, codex, "--capture-codex", *extra), runner=LaunchctlCli(job)) == 0
+    assert inst.main(args(claude, codex, *extra), runner=LaunchctlCli(job, loaded=True)) == 0
+    assert plistlib.loads(job.read_bytes())["ProgramArguments"][-2:] == ["--agent", "codex"]
+    assert inst.capture_agents("not a plist") == ()
+    assert inst.capture_agents("") == ()
+
+
+def test_uninstall_removes_the_capture_job(homes, tmp_path, monkeypatch):
+    monkeypatch.setattr(inst.sys, "platform", "darwin")
+    claude, codex = homes
+    agents_dir = tmp_path / "LaunchAgents"
+    job = agents_dir / "com.mnemohive.capture.plist"
+    extra = ["--launch-agents-dir", str(agents_dir), "--yes"]
+    assert inst.main(args(claude, codex, "--auto-capture", *extra), runner=LaunchctlCli(job)) == 0
+    assert job.exists()
+    gone = LaunchctlCli(job, loaded=True)
+    assert inst.main(args(claude, codex, "--uninstall", *extra), runner=gone) == 0
+    assert not job.exists() and ["launchctl", "bootout"] in [c[:2] for c in gone.calls]
+
+
+def test_without_auto_capture_launchd_is_left_alone(homes, tmp_path, monkeypatch):
+    monkeypatch.setattr(inst.sys, "platform", "darwin")
+    claude, codex = homes
+    cli = FakeCli()
+    agents_dir = tmp_path / "LaunchAgents"
+    assert (
+        inst.main(args(claude, codex, "--launch-agents-dir", str(agents_dir), "--yes"), runner=cli)
+        == 0
+    )
+    assert not agents_dir.exists() and not [c for c in cli.calls if c[0] == "launchctl"]
+
+
+def test_auto_capture_elsewhere_says_to_run_capture_yourself(homes, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(inst.sys, "platform", "linux")
+    claude, codex = homes
+    agents_dir = tmp_path / "LaunchAgents"
+    cli = FakeCli()
+    extra = ["--auto-capture", "--launch-agents-dir", str(agents_dir), "--yes"]
+    assert inst.main(args(claude, codex, *extra), runner=cli) == 0
+    assert "Automatic capture is set up on macOS only" in capsys.readouterr().out
+    assert not agents_dir.exists() and not [c for c in cli.calls if c[0] == "launchctl"]

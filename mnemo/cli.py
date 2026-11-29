@@ -29,6 +29,7 @@ import asyncio
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from mnemo.install import main as install_main
 
@@ -183,6 +184,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--since", type=float, default=2.0, metavar="DAYS", help="conversations this recent"
     )
     capture.add_argument("--idle", type=float, default=30.0, metavar="MIN", help=argparse.SUPPRESS)
+    # The hourly launchd job (mnemo install --auto-capture): one dated line per run.
+    capture.add_argument("--scheduled", action="store_true", help=argparse.SUPPRESS)
     capture.add_argument("--limit", type=_limit, metavar="N", help="read at most N conversations")
     capture.add_argument(
         "--transcript", action="append", type=Path, default=[], help="read only this file"
@@ -237,10 +240,23 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def _capture(args: argparse.Namespace) -> int:
-    from mnemo.capture import DEFAULT_AGENTS, Options, build_worker, run, save_file, write_result
+    import time
+
+    from mnemo.capture import exclusive, lock_path
     from mnemo.config import get_settings
 
     settings = get_settings()
+    stamp = time.strftime("%Y-%m-%d %H:%M")
+    with exclusive(lock_path(settings)) as alone:
+        if not alone:
+            print(f"{stamp} another mnemo capture is running; nothing done.")
+            return 0
+        return _capture_locked(args, settings, stamp)
+
+
+def _capture_locked(args: argparse.Namespace, settings: Any, stamp: str) -> int:
+    from mnemo.capture import DEFAULT_AGENTS, Options, build_worker, run, save_file, write_result
+
     if args.source is not None:
         asyncio.run(save_file(settings, args.source))
         return 0
@@ -257,8 +273,10 @@ def _capture(args: argparse.Namespace) -> int:
         write_result(result, args.out)
     verb = "proposed" if args.dry_run else "saved"
     saved = sum(p.outcome in ("proposed", "saved") for p in result.proposals)
-    print(f"{saved} notes {verb} from {len(result.read)} conversations.")
-    return 0
+    failed = f"; {len(result.failed)} failed, left for the next run" if result.failed else ""
+    prefix = f"{stamp} " if args.scheduled else ""
+    print(f"{prefix}{saved} notes {verb} from {len(result.read)} conversations{failed}.")
+    return 1 if result.failed and len(result.failed) == len(result.read) else 0
 
 
 if __name__ == "__main__":

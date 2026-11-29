@@ -1,5 +1,16 @@
 # Mnemo — implementation status
 
+## Capture runs every hour on its own (November 28, 2026)
+
+`mnemo install --auto-capture` (macOS) adds a launchd job that runs `mnemo capture`
+every hour, so finished Claude Code conversations (and Codex ones with
+`--capture-codex`) are read and what lasts is saved as low-trust memories without
+anyone asking. Capture now holds a lock, leaves a conversation the model fails on for
+the next run, and logs a dated line per run to `capture.log` beside the store. A
+launchd run on the owner's Mac reached the Claude login and proposed 8 notes from a
+Gambit conversation
+([spec §49](PROJECT_SPEC.md#49-capture-runs-every-hour-on-its-own--november-28-2026)).
+
 ## Agents save what lasts without being asked (November 23, 2026)
 
 The memory policy, the server's instructions and `memory_create` now ask agents to

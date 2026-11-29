@@ -9,6 +9,7 @@ import asyncio
 import io
 import json
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -489,3 +490,96 @@ def test_codex_conversations_are_read_only_when_asked(env, home, repo):
     _codex_transcript(home, repo)
     worker = FakeWorker(NOTES[:1])
     assert _run(worker) == [] and worker.prompts == []  # default: Claude Code only
+
+
+# --- Running every hour ------------------------------------------------------------------
+
+
+class FailingWorker(FakeWorker):
+    def complete(self, system: str, user: str) -> str:
+        raise RuntimeError("claude exited 1: not logged in")
+
+
+def test_a_conversation_the_model_fails_on_is_left_for_the_next_run(env, home, repo):
+    _claude_transcript(home, repo)
+    out = io.StringIO()
+    result = asyncio.run(capture.run(get_settings(), FailingWorker([]), Options(), out=out))
+    assert len(result.failed) == 1 and result.proposals == []
+    assert "failed   RuntimeError: claude exited 1: not logged in" in out.getvalue()
+    assert [p.outcome for p in _run(FakeWorker(NOTES))] == ["saved", "saved"]
+
+
+def test_one_failing_conversation_does_not_stop_the_others(env, home, repo, tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=other, check=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://github.com/acme/other.git"],
+        cwd=other,
+        check=True,
+    )
+    _claude_transcript(home, repo, name="a")
+    own = {
+        "type": "user",
+        "cwd": str(other),
+        "message": {"role": "user", "content": "Releases are tagged from main."},
+    }
+    slug = str(other).replace("/", "-")
+    _write(
+        home / ".claude" / "projects" / slug / "b.jsonl",
+        [line for line in _claude_lines(other) if line.get("type") == "mode"] + [own],
+        modified=OLD - 60,
+    )
+
+    class FailsOnWidget(FakeWorker):
+        def complete(self, system: str, user: str) -> str:
+            if "make test" in user:
+                raise RuntimeError("too long")
+            return super().complete(system, user)
+
+    result = asyncio.run(
+        capture.run(get_settings(), FailsOnWidget(NOTES[:1]), Options(), out=io.StringIO())
+    )
+    assert len(result.failed) == 1 and "widget" in result.failed[0]
+    assert [(p.project, p.outcome) for p in result.proposals] == [
+        ("github.com/acme/other", "saved")
+    ]
+
+
+def test_a_second_capture_does_nothing_while_one_is_running(env, home, repo, monkeypatch, capsys):
+    _claude_transcript(home, repo)
+    worker = FakeWorker(NOTES)
+    monkeypatch.setattr(capture, "build_worker", lambda *a: worker)
+    with capture.exclusive(capture.lock_path(get_settings())) as alone:
+        assert alone
+        with capture.exclusive(capture.lock_path(get_settings())) as second:
+            assert not second
+        assert cli.main(["capture", "--scheduled"]) == 0
+    assert "another mnemo capture is running; nothing done." in capsys.readouterr().out
+    assert worker.prompts == []
+    assert cli.main(["capture", "--scheduled"]) == 0  # the lock is free again
+    line = capsys.readouterr().out.strip().splitlines()[-1]
+    assert re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d 2 notes saved from 1 conversations\.", line)
+
+
+def test_a_failed_conversation_keeps_its_history_for_a_resumed_copy(env, home, repo):
+    """A resumed session starts with a copy of its parent's messages. When the newer
+    conversation fails, the older one with the same history is still read in full."""
+    _claude_transcript(home, repo, name="newer")
+    _claude_transcript(home, repo, name="older", modified=OLD - 60)
+
+    class FailsFirst(FakeWorker):
+        calls = 0
+
+        def complete(self, system: str, user: str) -> str:
+            FailsFirst.calls += 1
+            if FailsFirst.calls == 1:
+                raise RuntimeError("timeout")
+            return super().complete(system, user)
+
+    worker = FailsFirst(NOTES[:1])
+    result = asyncio.run(capture.run(get_settings(), worker, Options(), out=io.StringIO()))
+    assert len(result.failed) == 1 and result.failed[0].endswith("newer.jsonl")
+    (sent,) = worker.prompts
+    assert "make test" in sent  # the older copy was read, history and all
+    assert [p.outcome for p in result.proposals] == ["saved"]

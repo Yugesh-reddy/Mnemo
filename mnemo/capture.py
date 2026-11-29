@@ -22,7 +22,9 @@ an existing memory, is skipped, so it never changes another agent's memory.
 
 Progress (which conversations were read, up to which message) is kept in
 ``capture-state.json`` beside the store; ``--dry-run`` reads and proposes without
-saving or recording progress.
+saving or recording progress. ``mnemo install --auto-capture`` runs it every hour
+(``--scheduled``); a lock beside the store keeps two runs from reading the same
+conversations, and a conversation the model fails on is left to the next run.
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -484,6 +487,28 @@ class State:
 # --- The run --------------------------------------------------------------------------
 
 
+@contextmanager
+def exclusive(path: Path) -> Iterator[bool]:
+    """True while this process holds the lock file at ``path``; False when another run
+    holds it. Where file locks are unavailable (Windows), always True."""
+    try:
+        import fcntl
+    except ImportError:
+        yield True
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
 @dataclass
 class Proposal:
     namespace: str
@@ -500,6 +525,7 @@ class Proposal:
 class Result:
     proposals: list[Proposal] = field(default_factory=list)
     read: list[dict[str, Any]] = field(default_factory=list)  # transcript, agent, turns
+    failed: list[str] = field(default_factory=list)  # transcripts left for the next run
 
 
 @dataclass
@@ -510,6 +536,10 @@ class Options:
     limit: int | None = None
     only: list[Path] = field(default_factory=list)  # read just these transcripts
     dry_run: bool = False
+
+
+def lock_path(settings: Settings) -> Path:
+    return settings.db.with_name("capture.lock")
 
 
 def pending(
@@ -573,11 +603,11 @@ async def run(settings: Settings, worker: Worker, options: Options, out: Any = N
         project = detect_project(conv.folder) if conv.folder else None
         if project is None:
             continue
-        seen.update(turn.key for turn in conv.turns)
         result.read.append(
             {"transcript": str(conv.path), "agent": conv.agent, "turns": len(conv.turns)}
         )
         if not any(turn.role == "user" for turn in turns):
+            seen.update(turn.key for turn in conv.turns)
             if not options.dry_run:
                 state.mark(conv.path, conv.turns)
             continue
@@ -601,7 +631,15 @@ async def run(settings: Settings, worker: Worker, options: Options, out: Any = N
             file=out,
             flush=True,
         )
-        notes = await asyncio.to_thread(notes_for, worker, project, known[:KNOWN_LIMIT], turns)
+        try:
+            notes = await asyncio.to_thread(notes_for, worker, project, known[:KNOWN_LIMIT], turns)
+        except Exception as exc:  # noqa: BLE001 - one conversation must not stop the rest
+            # Not marked as read, so the next run tries it again.
+            result.failed.append(str(conv.path))
+            print(f"  failed   {type(exc).__name__}: {str(exc)[:300]}", file=out, flush=True)
+            continue
+        # Only now: a conversation that failed keeps its history for a copy of it.
+        seen.update(turn.key for turn in conv.turns)
         batch = [
             Proposal(
                 namespace, project, conv.agent, str(conv.path), n.subject, n.predicate, n.value

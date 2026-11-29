@@ -23,7 +23,12 @@ when named with ``--agent claude-desktop``, gets a server in
 memories, and has no instructions file. Antigravity (when installed, standalone or
 inside T3 Code) gets a ``mnemo`` server in each Gemini folder's
 ``config/mcp_config.json``; it reads the server's own instructions, so it needs no
-policy file. Text written into a file sits between mnemo markers, so it can be updated
+policy file. With ``--auto-capture`` (macOS), a launchd job
+(``~/Library/LaunchAgents/com.mnemohive.capture.plist``) runs ``mnemo capture`` every hour,
+so finished Claude Code conversations (and Codex ones with ``--capture-codex``) are read
+and what lasts is saved without anyone asking; later installs keep it, and
+``--no-auto-capture`` or ``--uninstall`` removes it. Text
+written into a file sits between mnemo markers, so it can be updated
 or removed without touching the rest of the file. Each agent gets its own MNEMO_ACTOR;
 all of them share one store file (MNEMO_DB, default ~/.mnemo/mnemo.db), namespace and
 user.
@@ -42,6 +47,7 @@ import asyncio
 import difflib
 import json
 import os
+import plistlib
 import re
 import shlex
 import shutil
@@ -574,6 +580,8 @@ class FileChange:
 class Command:
     description: str
     argv: list[str]
+    after_files: bool = False
+    """Run after the file changes are written (loading a job whose file they write)."""
 
 
 def _read(path: Path) -> str:
@@ -616,6 +624,59 @@ def remind_command(settings: Settings) -> str:
     exe = server.with_name(server.name.replace("mnemo-mcp-direct", "mnemo"))
     argv = [str(exe), "remind", "--hook", "--db", str(settings.db)]
     return subprocess.list2cmdline(argv) if _is_windows() else shlex.join(argv)
+
+
+CAPTURE_LABEL = "com.mnemohive.capture"
+CAPTURE_INTERVAL = 3600  # seconds between automatic capture runs
+CAPTURE_PATH = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin")
+
+
+def default_launch_agents_dir() -> Path:
+    return Path.home() / "Library" / "LaunchAgents"
+
+
+def capture_job(
+    settings: Settings, backend: str, agents: Sequence[str], claude: str
+) -> dict[str, object]:
+    """The launchd job that runs ``mnemo capture`` every hour. launchd starts it with
+    almost no environment, so it gets the store settings the agents' servers use and a
+    PATH that finds ``claude`` (capture asks Haiku through it)."""
+    server = Path(server_command())
+    exe = server.with_name(server.name.replace("mnemo-mcp-direct", "mnemo"))
+    argv = [str(exe), "capture", "--scheduled"]
+    for agent in agents:
+        argv += ["--agent", agent]
+    env = server_env(settings, "mnemo-capture", backend)
+    env["PATH"] = os.pathsep.join(dict.fromkeys([str(Path(claude).parent), *CAPTURE_PATH]))
+    log = str(settings.db.with_name("capture.log"))
+    return {
+        "Label": CAPTURE_LABEL,
+        "ProgramArguments": argv,
+        "EnvironmentVariables": env,
+        "StartInterval": CAPTURE_INTERVAL,
+        "RunAtLoad": True,
+        "ProcessType": "Background",
+        "LowPriorityIO": True,
+        "Nice": 10,
+        "StandardOutPath": log,
+        "StandardErrorPath": log,
+    }
+
+
+def capture_agents(plist: str) -> tuple[str, ...]:
+    """Whose conversations an installed capture job reads (empty: no job)."""
+    try:
+        argv = plistlib.loads(plist.encode())["ProgramArguments"] if plist.strip() else []
+    except (plistlib.InvalidFileException, KeyError, TypeError, ValueError):
+        return ()
+    if not argv:
+        return ()
+    agents = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "--agent"]
+    return tuple(a for a in agents if a in ("claude-code", "codex")) or ("claude-code",)
+
+
+def capture_plist(job: dict[str, object] | None) -> str:
+    return plistlib.dumps(job, sort_keys=False).decode() if job else ""
 
 
 _OUR_HOOKS = {
@@ -707,6 +768,9 @@ def plan(
     antigravity_optional: bool = False,
     session_brief: bool = True,
     save_reminder: bool = False,
+    auto_capture: Sequence[str] | None = None,
+    launch_agents_dir: Path | None = None,
+    platform: str | None = None,
 ) -> tuple[list[Command], list[FileChange], list[str]]:
     """Commands, file changes and notes for the agents. ``opencode_optional``,
     ``cursor_optional`` and ``antigravity_optional``: the client was detected rather than
@@ -895,6 +959,56 @@ def plan(
                 "project; started elsewhere it can use global memories only. It asks before "
                 "each Mnemo tool call until you allow them."
             )
+    if (platform or sys.platform) == "darwin":
+        job_path = (launch_agents_dir or default_launch_agents_dir()) / f"{CAPTURE_LABEL}.plist"
+        existing = _read(job_path)
+        if auto_capture is None:  # not asked either way: keep the job that is there
+            auto_capture = capture_agents(existing)
+        claude = shutil.which("claude") if auto_capture and not uninstall else None
+        if auto_capture and not uninstall and claude is None:
+            notes.append(
+                "Skipped automatic capture: it asks Haiku through the Claude Code CLI, "
+                "which was not found."
+            )
+        job = capture_job(settings, backend, auto_capture, claude) if claude else None
+        target = capture_plist(job)
+        if existing or target:
+            domain = f"gui/{os.getuid()}"
+            loaded = runner(["launchctl", "print", f"{domain}/{CAPTURE_LABEL}"]).returncode == 0
+            changed = target != existing
+            if loaded and (changed or not target):
+                commands.append(
+                    Command(
+                        "Stop the automatic capture job",
+                        ["launchctl", "bootout", f"{domain}/{CAPTURE_LABEL}"],
+                    )
+                )
+            if target and (changed or not loaded):
+                commands.append(
+                    Command(
+                        "Start the automatic capture job (every hour)",
+                        ["launchctl", "bootstrap", domain, str(job_path)],
+                        after_files=True,
+                    )
+                )
+            edit(job_path, lambda _text: target)
+            remove_if_empty.add(job_path)
+        if job is not None:
+            whose = "Claude Code and Codex" if "codex" in auto_capture else "Claude Code"
+            notes.append(
+                f"Every hour, `mnemo capture` reads {whose} conversations in projects that "
+                "have been idle for 30 minutes and saves what lasts as low-trust memories "
+                "(actor mnemo-capture). It asks Haiku through your Claude login, so it uses "
+                f"your Claude usage. Log: {services.where(settings.db.with_name('capture.log'))}."
+                " --no-auto-capture removes it."
+            )
+            if "codex" in auto_capture:
+                notes.append("Codex conversations are sent to Anthropic's Haiku to be read.")
+    elif auto_capture and not uninstall:
+        notes.append(
+            "Automatic capture is set up on macOS only; elsewhere run `mnemo capture` "
+            "yourself or from cron or Task Scheduler."
+        )
     changes = [
         FileChange(path, before, after, path in remove_if_empty)
         for path, (before, after) in texts.items()
@@ -1052,6 +1166,21 @@ def main(
         help="also remind Claude Code at the end of a task to save what lasts (off by "
         "default: in the agent eval it added saves of one-off answers and no new saves)",
     )
+    parser.add_argument(
+        "--auto-capture",
+        action="store_true",
+        help="macOS: every hour, have Haiku save what lasts from finished Claude Code "
+        "conversations (uses your Claude usage; kept by later installs)",
+    )
+    parser.add_argument(
+        "--no-auto-capture", action="store_true", help="remove the automatic capture job"
+    )
+    parser.add_argument(
+        "--capture-codex",
+        action="store_true",
+        help="with --auto-capture: read Codex conversations too (sends them to Anthropic)",
+    )
+    parser.add_argument("--launch-agents-dir", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--skip-migrate", action="store_true")
     parser.add_argument("--skip-checks", action="store_true", help="don't probe the services")
     parser.add_argument(
@@ -1111,6 +1240,16 @@ def main(
             antigravity_optional=not (args.agent and "antigravity" in args.agent),
             session_brief=not args.no_session_brief,
             save_reminder=args.save_reminder,
+            auto_capture=(
+                ()
+                if args.no_auto_capture
+                else (
+                    ("claude-code", "codex")
+                    if args.capture_codex
+                    else ("claude-code",) if args.auto_capture else None
+                )
+            ),
+            launch_agents_dir=args.launch_agents_dir,
         )
     except InstallError as exc:
         print(f"mnemo-install: {exc}", file=sys.stderr)
@@ -1210,13 +1349,18 @@ def main(
             )
         else:
             print(f"Embedded {counts['embedded']} memories.")
-    for step in commands:
+    for step in [c for c in commands if not c.after_files]:
         result = run(step.argv)
         if result.returncode != 0:
             print(f"mnemo-install: failed: {step.description}\n{result.stderr}", file=sys.stderr)
             return 1
     for change in changes:
         change.apply()
+    for step in [c for c in commands if c.after_files]:
+        result = run(step.argv)
+        if result.returncode != 0:
+            print(f"mnemo-install: failed: {step.description}\n{result.stderr}", file=sys.stderr)
+            return 1
     print("Done. Start new agent sessions to pick up the changes.")
     return 0
 
