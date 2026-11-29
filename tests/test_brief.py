@@ -405,3 +405,26 @@ async def test_what_the_user_said_comes_first_and_captured_notes_last(env, repo,
     monkeypatch.setattr(brief_mod, "MAX_CHARS", 2000)
     lines = [line for line in (await brief_mod.brief(repo)).splitlines() if line.startswith("- ")]
     assert sum(not line.startswith("- cap") for line in lines) == 9 and len(lines) < 20
+
+
+async def test_memories_saved_before_the_remote_are_in_the_project_lane(env, repo):
+    from mnemo.project import normalize_project_path
+
+    old = f"default@path:{normalize_project_path(repo.resolve())}"
+    conn = await connect(env)
+    try:
+        await (await _direct(conn, old)).create(
+            "tests", "command", "make check", request_id=uuid4(), source="user"
+        )
+        await (await _direct(conn, f"default@{PROJECT}")).create(
+            "ci", "runner", "github actions", request_id=uuid4(), source="user"
+        )
+    finally:
+        await conn.close()
+    lanes = await brief_mod._lanes(get_settings(), repo)
+    assert [(lane.heading, lane.total) for lane in lanes] == [
+        (f"Project ({PROJECT})", 2),
+        ("Global", 0),
+    ]
+    text = brief_mod.render(lanes)
+    assert "make check" in text and "github actions" in text

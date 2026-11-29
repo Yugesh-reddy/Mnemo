@@ -322,3 +322,32 @@ async def test_search_matches_memory_search_over_stdio(_disposable_test_db, monk
     ]
     # Vectors are float32: scores agree to float32 precision, not to the last bit.
     assert [h["score"] for h in hits] == pytest.approx([h["score"] for h in expected], abs=1e-6)
+
+
+async def test_ls_in_a_repository_reads_what_was_saved_before_its_remote(
+    env, capsys, tmp_path, monkeypatch
+):
+    import subprocess
+
+    from mnemo.project import normalize_project_path
+
+    repo = tmp_path / "widget"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", f"https://{PROJECT}.git"], cwd=repo, check=True
+    )
+    monkeypatch.delenv("MNEMO_PROJECT")
+    monkeypatch.chdir(repo)
+    get_settings.cache_clear()
+    conn = await connect(env)
+    try:
+        old = await _direct(conn, f"default@path:{normalize_project_path(repo.resolve())}")
+        await old.create("tests", "command", "make check", request_id=uuid4(), source="user")
+    finally:
+        await conn.close()
+    code, out, _ = await run(capsys, "ls")
+    assert code == 0 and "tests · command = make check" in out
+    assert out.splitlines()[0].endswith(
+        f"scopes: project ({PROJECT}), project ({repo.resolve()}), global"
+    )

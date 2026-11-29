@@ -5,6 +5,11 @@ server's working directory identifies the project. Remote URLs normalize to
 ``host/owner/repo`` without credentials, ports or ``.git``, so an SSH clone and an
 HTTPS clone of one repository share memory. A repository without a usable remote
 falls back to its top-level path; outside a repository there is no project.
+
+A repository that gains a remote changes its name from its path to the remote. The
+memories saved under the path stay where they are and are read as part of the project
+(``project_aliases``): searched, briefed, updated and retracted in place, while new
+memories go to the remote's name. Nothing in the store is moved or rewritten.
 """
 
 from __future__ import annotations
@@ -89,6 +94,26 @@ def detect_project(cwd: Path | str) -> str | None:
         if project:
             return project
     return f"path:{normalize_project_path(Path(top).resolve())}"
+
+
+def project_aliases(namespace: str, project: str | None, cwd: Path | str | None) -> list[str]:
+    """Namespaces that also belong to the project detected in ``cwd``: its path-named
+    namespace when the project is named by a remote (what was saved before the remote
+    was added). None when ``project`` is set explicitly, which names one namespace."""
+    if project or cwd is None:
+        return []
+    top = _git(Path(cwd), "rev-parse", "--show-toplevel")
+    if top is None:
+        return []
+    path = f"path:{normalize_project_path(Path(top).resolve())}"
+    return [] if detect_project(cwd) == path else [f"{namespace}@{path}"]
+
+
+def server_aliases(
+    namespace: str, project: str | None, project_dir: str | None, cwd: Path | str
+) -> list[str]:
+    """``project_aliases`` for a Mnemo server started in ``cwd`` (see server_lanes)."""
+    return project_aliases(namespace, project, project_root(project_dir, cwd))
 
 
 def project_root(project_dir: str | None, cwd: Path | str) -> Path | None:

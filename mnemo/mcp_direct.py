@@ -29,12 +29,12 @@ from mcp.types import CallToolResult, TextContent
 from pydantic import ValidationError
 
 from mnemo.config import Settings, get_settings
-from mnemo.core import MnemoStore
+from mnemo.core import MnemoStore, canonicalize
 from mnemo.db import check_schema, connect
 from mnemo.direct import DirectMemory
 from mnemo.embedder import Embedder, build_embedder
 from mnemo.errors import ErrorCode, MnemoError
-from mnemo.project import server_lanes
+from mnemo.project import server_aliases, server_lanes
 from mnemo.services import service_error
 from mnemo.sqlite import Connection
 
@@ -46,6 +46,7 @@ MAX_REQUEST_ID = 200
 
 _embedder: Embedder | None = None
 _lanes: dict[str, str] = {}  # scope -> namespace, resolved once per server process
+_aliases: list[str] = []  # more namespaces of the project scope (see project_aliases)
 
 
 def _settings() -> Settings:
@@ -63,11 +64,14 @@ def _actor(settings: Settings) -> str:
 
 @asynccontextmanager
 async def lifespan(server: FastMCP) -> AsyncIterator[dict[str, Any]]:
-    global _embedder, _lanes
+    global _embedder, _lanes, _aliases
     settings = _settings()
     _lanes = _resolve_lanes(settings)
+    _aliases = server_aliases(
+        settings.namespace, settings.project, settings.project_dir, Path.cwd()
+    )
     # On stderr, which clients show as the server's log: which project this server serves.
-    scopes = ", ".join(f"{scope}={namespace}" for scope, namespace in _lanes.items())
+    scopes = ", ".join(f"{scope}={namespace}" for scope, namespace in _reading())
     print(f"mnemo-mcp-direct: scopes {scopes}", file=sys.stderr, flush=True)
     embedder = build_embedder(settings)
     try:
@@ -181,17 +185,28 @@ def _scope(requested: str | None) -> str:
     return requested
 
 
-async def _scope_of(conn: Connection, settings: Settings, fact_id: UUID) -> str:
-    """The scope holding fact_id. Unknown IDs use the first scope, which reports NOT_FOUND."""
+def _reading() -> list[tuple[str, str]]:
+    """(scope, namespace) for every namespace this server reads: the project's own, then
+    the ones it was saved under before (aliases), then global."""
+    pairs = list(_lanes.items())
+    if "project" in _lanes:
+        pairs[1:1] = [("project", alias) for alias in _aliases]
+    return pairs
+
+
+async def _scope_of(conn: Connection, settings: Settings, fact_id: UUID) -> tuple[str, str]:
+    """The scope and namespace holding fact_id. Unknown IDs use the first scope, which
+    reports NOT_FOUND."""
+    pairs = _reading()
     namespace = await conn.fetchval(
         "SELECT namespace FROM memory_fact WHERE fact_id=?1 "
         "AND namespace IN (SELECT value FROM json_each(?2)) AND user_id=?3 AND agent_id=?4",
         fact_id,
-        list(_lanes.values()),
+        [ns for _, ns in pairs],
         settings.user_id,
         settings.agent_id,
     )
-    return next((scope for scope, ns in _lanes.items() if ns == namespace), next(iter(_lanes)))
+    return next(((scope, ns) for scope, ns in pairs if ns == namespace), pairs[0])
 
 
 class _EmbedOnce:
@@ -218,8 +233,10 @@ async def _run[T](
     scope: str | None = None,
     fact_id: str | None = None,
     embedder: Embedder | None = None,
+    namespace: str | None = None,
 ) -> tuple[T, str]:
-    """Run fn in one scope: the one holding fact_id, else the requested/default scope."""
+    """Run fn in one namespace: the one holding fact_id, else ``namespace`` (one of the
+    scope's), else the requested/default scope's own."""
     if _embedder is None:
         raise RuntimeError("Direct MCP lifespan is not running")
     settings = _settings()
@@ -228,13 +245,13 @@ async def _run[T](
         try:
             await check_schema(conn)
             if fact_id is not None:
-                scope = await _scope_of(conn, settings, _id(fact_id, "fact_id"))
+                scope, namespace = await _scope_of(conn, settings, _id(fact_id, "fact_id"))
             scope = _scope(scope)
             store = MnemoStore(
                 conn,
                 embedder or _embedder,
                 settings=settings,
-                namespace=_lanes[scope],
+                namespace=namespace or _lanes[scope],
                 user_id=settings.user_id,
                 agent_id=settings.agent_id,
             )
@@ -277,6 +294,11 @@ async def memory_create(
     projects). request_id is optional: send the same value again only to retry this
     exact change.
     """
+    if _scope(scope) == "project":
+        # A memory saved under the project's old name counts as existing here too.
+        key = canonicalize(subject, predicate)
+        for alias in _aliases:
+            await _run(lambda d: d._existing_key(key), scope="project", namespace=alias)
     result, used = await _run(
         lambda d: d.create(
             subject,
@@ -317,8 +339,10 @@ async def memory_search(query: str, limit: int = 5) -> dict:
     """
     hits: list[dict] = []
     once = _EmbedOnce(_embedder) if _embedder is not None else None
-    for lane in list(_lanes):
-        found, scope = await _run(lambda d: d.search(query, limit=limit), scope=lane, embedder=once)
+    for lane, namespace in _reading():
+        found, scope = await _run(
+            lambda d: d.search(query, limit=limit), scope=lane, namespace=namespace, embedder=once
+        )
         hits += [_scoped(hit, scope) for hit in found]
     hits.sort(key=lambda hit: hit["score"], reverse=True)  # stable: project first on ties
     return {"hits": hits[:limit]}

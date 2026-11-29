@@ -231,3 +231,66 @@ async def test_a_client_names_the_project_directory_as_cursor_does(
                 await unexpanded.call_tool("memory_create", create("user", "editor", "helix"))
             )
             assert note["scope"] == "global"
+
+
+async def test_memories_saved_before_a_remote_was_added_stay_in_the_project(
+    _disposable_test_db, clean_memory, tmp_path
+):
+    """A repository without a remote is named by its path; adding a remote renames it.
+    What was saved under the path is still searched, guarded against duplicates, updated
+    and retracted in place, while new memories go to the remote's name."""
+    namespace = "shared-alias-" + uuid4().hex
+    repo = tmp_path / "widget"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    env = server_env(_disposable_test_db, namespace, "claude-code", None)
+    async with asyncio.timeout(60):
+        async with agent(env, cwd=repo) as before:
+            old = payload(await before.call_tool("memory_create", create("lint", "tool", "ruff")))
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://github.com/Acme/Widget.git"],
+        cwd=repo,
+        check=True,
+    )
+    async with asyncio.timeout(60):
+        async with (
+            agent(env, cwd=repo) as after,
+            agent(server_env(_disposable_test_db, namespace, "codex", WIDGET)) as named,
+        ):
+            hits = payload(await after.call_tool("memory_search", {"query": "lint tool"}))["hits"]
+            assert [(h["fact_id"], h["scope"]) for h in hits] == [(old["fact_id"], "project")]
+            again = payload(
+                await after.call_tool("memory_create", create("lint", "tool", "flake8")),
+                code="ALREADY_EXISTS",
+            )
+            assert again["details"]["fact_id"] == old["fact_id"]
+            got = payload(await after.call_tool("memory_get", {"fact_id": old["fact_id"]}))
+            updated = payload(
+                await after.call_tool(
+                    "memory_update",
+                    {
+                        "fact_id": old["fact_id"],
+                        "value": "ruff and mypy",
+                        "expected_event_id": got["current_event_id"],
+                    },
+                )
+            )
+            assert updated["scope"] == "project" and updated["fact_id"] == old["fact_id"]
+            new = payload(await after.call_tool("memory_create", create("ci", "runner", "gha")))
+            # The new memory is under the remote's name: a server named for it finds it.
+            hits = payload(await named.call_tool("memory_search", {"query": "ci runner"}))["hits"]
+            assert new["fact_id"] in [h["fact_id"] for h in hits]
+            assert old["fact_id"] not in [h["fact_id"] for h in hits]
+            history = payload(await after.call_tool("memory_history", {"fact_id": old["fact_id"]}))
+            retracted = payload(
+                await after.call_tool(
+                    "memory_retract",
+                    {
+                        "fact_id": old["fact_id"],
+                        "expected_event_id": history["entries"][0]["event_id"],
+                    },
+                )
+            )
+            assert retracted["scope"] == "project"
+            hits = payload(await after.call_tool("memory_search", {"query": "lint tool"}))["hits"]
+            assert old["fact_id"] not in [h["fact_id"] for h in hits]

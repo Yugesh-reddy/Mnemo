@@ -30,7 +30,7 @@ from mnemo.core import MnemoStore, _row_value
 from mnemo.db import check_schema, connect
 from mnemo.direct import DirectMemory
 from mnemo.errors import ErrorCode, MnemoError
-from mnemo.project import resolve_lanes
+from mnemo.project import project_aliases, resolve_lanes
 from mnemo.services import service_error, where
 from mnemo.sqlite import Connection
 
@@ -165,6 +165,11 @@ async def _scopes(
 ) -> Scopes:
     lanes = resolve_lanes(settings.namespace, settings.project, cwd)
     scopes = Scopes(settings.namespace, {namespace: label for label, namespace in lanes.items()})
+    if "project" in lanes:  # the names the project was saved under before, read as it
+        pairs = list(scopes.lanes.items())
+        aliases = project_aliases(settings.namespace, settings.project, cwd)
+        pairs[1:1] = [(alias, "project") for alias in aliases if alias not in scopes.lanes]
+        scopes.lanes = dict(pairs)
     if every:
         for namespace in await _all_namespaces(conn, settings):
             if namespace not in scopes.lanes:

@@ -659,6 +659,33 @@ def test_the_model_sees_saved_values_and_is_told_to_skip_code_details(env, home,
     assert "reading the code" in capture.SYSTEM
 
 
+def test_memories_saved_before_the_remote_count_as_saved(env, home, repo):
+    from mnemo.project import normalize_project_path
+
+    old = f"default@path:{normalize_project_path(repo.resolve())}"
+
+    async def seed():
+        conn = await connect(str(env))
+        try:
+            memory = DirectMemory(MnemoStore(conn, build_embedder(get_settings()), namespace=old))
+            for subject, predicate, value in (
+                ("widget tests", "run command", "make check"),
+                ("integration tests", "token", "Tests read GITHUB_TOKEN."),
+            ):
+                await memory.create(
+                    subject, predicate, value, request_id=uuid4(), actor="codex", source="user"
+                )
+        finally:
+            await conn.close()
+
+    asyncio.run(seed())
+    _claude_transcript(home, repo)
+    worker = FakeWorker([NOTES[0], dict(NOTES[1], subject="integration tests ")])
+    assert [p.outcome for p in _run(worker)] == ["exists", "similar"]
+    assert "- widget tests · run command: make check" in worker.prompts[0]
+    assert asyncio.run(_rows(env, f"default@{PROJECT}")) == []
+
+
 def test_a_failed_conversation_keeps_its_history_for_a_resumed_copy(env, home, repo):
     """A resumed session starts with a copy of its parent's messages. When the newer
     conversation fails, the older one with the same history is still read in full."""

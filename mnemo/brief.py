@@ -26,7 +26,7 @@ from typing import Any, TextIO
 
 from mnemo.browse import _settings, _short, _source, _value, _when, clean, reading
 from mnemo.config import Settings
-from mnemo.project import server_lanes
+from mnemo.project import server_aliases, server_lanes
 
 CAPTURE_ACTOR = "mnemo-capture"  # mnemo.capture.ACTOR, without importing capture
 MAX_MEMORIES = 25
@@ -63,21 +63,25 @@ async def _lanes(settings: Settings, folder: Path) -> list[Lane]:
     """The scopes the server would use in ``folder`` (project first), each read on its
     own so a full project cannot crowd out the global memories."""
     lanes = server_lanes(settings.namespace, settings.project, settings.project_dir, folder)
+    aliases = server_aliases(settings.namespace, settings.project, settings.project_dir, folder)
     prefix = f"{settings.namespace}@"
     found = []
     async with reading(settings) as conn:
         for scope, namespace in lanes.items():
+            # The project's own namespace and the names it was saved under before.
+            namespaces = json.dumps([namespace, *(aliases if scope == "project" else [])])
             rows = await conn.fetch(
                 """
                 SELECT fact_id, subject, predicate, object_text, object_number, object_json,
                        actor, provenance, trust_level, recorded_at
                 FROM memory_current
-                WHERE namespace = ?1 AND user_id = ?2 AND agent_id = ?3
+                WHERE namespace IN (SELECT value FROM json_each(?1))
+                  AND user_id = ?2 AND agent_id = ?3
                 ORDER BY actor IS ?5, CASE trust_level WHEN 'high' THEN 0 WHEN 'medium'
                          THEN 1 ELSE 2 END, recorded_at DESC, seq DESC
                 LIMIT ?4
                 """,
-                namespace,
+                namespaces,
                 settings.user_id,
                 settings.agent_id,
                 MAX_MEMORIES,
@@ -85,8 +89,9 @@ async def _lanes(settings: Settings, folder: Path) -> list[Lane]:
             )
             total = await conn.fetchval(
                 "SELECT count(*) FROM memory_current "
-                "WHERE namespace = ?1 AND user_id = ?2 AND agent_id = ?3",
-                namespace,
+                "WHERE namespace IN (SELECT value FROM json_each(?1)) "
+                "AND user_id = ?2 AND agent_id = ?3",
+                namespaces,
                 settings.user_id,
                 settings.agent_id,
             )

@@ -7,7 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from mnemo.project import detect_project, normalize_project_path, normalize_remote
+from mnemo.project import (
+    detect_project,
+    normalize_project_path,
+    normalize_remote,
+    project_aliases,
+)
 
 
 @pytest.mark.parametrize(
@@ -110,3 +115,17 @@ def test_detect_project_gives_one_lane_across_windows_drive_case_and_slashes(mon
 
 def test_outside_a_repository_there_is_no_project(tmp_path):
     assert detect_project(tmp_path) is None
+
+
+def test_a_repository_named_by_its_remote_also_reads_its_path_name(tmp_path):
+    repo = tmp_path / "app"
+    (repo / "src").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    assert project_aliases("ns", None, repo) == []  # named by its path: nothing else
+    subprocess.run(
+        ["git", "remote", "add", "origin", "git@github.com:Team/App.git"], cwd=repo, check=True
+    )
+    path = f"ns@path:{normalize_project_path(repo.resolve())}"
+    assert project_aliases("ns", None, repo / "src") == [path]
+    assert project_aliases("ns", "github.com/team/app", repo) == []  # named explicitly
+    assert project_aliases("ns", None, tmp_path) == [] and project_aliases("ns", None, None) == []

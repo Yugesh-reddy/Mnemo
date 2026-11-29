@@ -38,7 +38,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -48,7 +48,7 @@ from uuid import UUID, uuid5
 from mnemo.config import Settings
 from mnemo.credentials import find_credential
 from mnemo.install import hide_secrets
-from mnemo.project import detect_project
+from mnemo.project import detect_project, project_aliases
 
 ACTOR = "mnemo-capture"
 AGENTS = ("claude-code", "codex")
@@ -633,12 +633,14 @@ async def run(settings: Settings, worker: Worker, options: Options, out: Any = N
                 state.mark(conv.path, conv.turns)
             continue
         namespace = f"{settings.namespace}@{project}"
+        # What the project was saved under before it had a remote counts as saved too.
+        aliases = project_aliases(settings.namespace, None, conv.folder)
         async with reading(settings) as conn:
             rows = await conn.fetch(
                 "SELECT subject, predicate, object_text, object_number, object_json "
-                "FROM memory_current WHERE namespace=?1 "
+                "FROM memory_current WHERE namespace IN (SELECT value FROM json_each(?1)) "
                 "AND user_id=?2 AND agent_id=?3 ORDER BY recorded_at DESC LIMIT ?4",
-                namespace,
+                json.dumps([namespace, *aliases]),
                 settings.user_id,
                 settings.agent_id,
                 KNOWN_LIMIT,
@@ -668,8 +670,9 @@ async def run(settings: Settings, worker: Worker, options: Options, out: Any = N
                 try:
                     await check_schema(conn)
                     memory = DirectMemory(_store(conn, settings, namespace, embedder))
+                    also = [DirectMemory(_store(conn, settings, a, embedder)) for a in aliases]
                     for proposal in batch:
-                        proposal.outcome = await save(memory, proposal)
+                        proposal.outcome = await save(memory, proposal, also)
                 finally:
                     await conn.close()
         except Exception as exc:  # noqa: BLE001 - one conversation must not stop the rest
@@ -693,17 +696,22 @@ async def run(settings: Settings, worker: Worker, options: Options, out: Any = N
     return result
 
 
-async def save(memory: Any, proposal: Proposal) -> str:
-    """Save one note unless its subject exists or a memory says nearly the same. A note
-    the store refuses (a credential, bad input) is skipped; any other error raises, so
-    the conversation is read again next run."""
+async def save(memory: Any, proposal: Proposal, also: Sequence[Any] = ()) -> str:
+    """Save one note unless its subject exists or a memory says nearly the same, here or
+    in ``also`` (the project's other namespaces). A note the store refuses (a
+    credential, bad input) is skipped; any other error raises, so the conversation is
+    read again next run."""
+    from mnemo.core import canonicalize
     from mnemo.errors import ErrorCode, MnemoError
 
     text = f"{proposal.subject} {proposal.predicate} {proposal.value}"
     embedding = await memory.store._embed(text)
-    if await memory._similar(UUID(int=0), embedding):
-        return "similar"
+    for scope in (memory, *also):
+        if await scope._similar(UUID(int=0), embedding):
+            return "similar"
     try:
+        for scope in also:
+            await scope._existing_key(canonicalize(proposal.subject, proposal.predicate))
         await memory.create(
             proposal.subject,
             proposal.predicate,
